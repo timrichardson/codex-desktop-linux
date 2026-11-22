@@ -11,6 +11,7 @@ const { escapeRegExp, findMatchingBrace } = require("../../scripts/patches/lib/m
 const { applyUnifiedComputerUsePatch } = require("./unified.js");
 
 const IDENT = "[A-Za-z_$][\\w$]*";
+const ENV_ALLOWLIST = "NODE_REPL_UNTRUSTED_ENV_ALLOWLIST";
 
 function only(source, pattern) {
   const matches = [...source.matchAll(pattern)];
@@ -111,6 +112,7 @@ function resumeHarness(source, trustedServicesKey) {
   const files = [null, oneAlias(buildSource, new RegExp(`\\(0,(${IDENT})\\.readFileSync\\)\\(new URL`, "g"))];
   const fileUrls = [null, oneAlias(buildSource, new RegExp(`\\(0,(${IDENT})\\.pathToFileURL\\)`, "g"))];
   const platforms = only(buildSource, new RegExp(`(${IDENT})\\[${IDENT}\\];if\\(!${IDENT}\\)throw Error\\(\`unsupported cua_repl platform`, "g"));
+  const allowlist = only(source, new RegExp(`(?:let |const |var |,)(${IDENT})="${ENV_ALLOWLIST}"(?=[,;])`, "g"));
   assert.equal(services[1], packageRoot[3]);
   assert.equal(services[1], call[2]);
 
@@ -138,7 +140,12 @@ function resumeHarness(source, trustedServicesKey) {
     [select[1]]: () => { throw Error("Unexpected fallback instead of cached selection"); },
     [config[1]]: async () => ({
       "mcp_servers.node_repl": {
-        command: "/node", args: [], env: { [packageRoot[4]]: "/bundled", [executable[1]]: "/node" },
+        command: "/node", args: [],
+        env: {
+          [packageRoot[4]]: "/bundled",
+          [executable[1]]: "/node",
+          [ENV_ALLOWLIST]: "EXISTING_KEY",
+        },
       },
     }),
     [identity[1]]: () => "test-identity",
@@ -147,7 +154,7 @@ function resumeHarness(source, trustedServicesKey) {
     [env[3]]: "browserIdentity",
     [fallback[1]]: { "mcp_servers.cua_repl": { enabled: false } },
     [cleanup[1]]: () => {},
-    r8: "NODE_REPL_ENV_DELETE",
+    [allowlist[1]]: ENV_ALLOWLIST,
     URL,
     require: name => {
       assert.equal(name, "node:path");
@@ -171,7 +178,7 @@ function resumeHarness(source, trustedServicesKey) {
   };
 }
 
-test("official per-thread CUA overrides carry the trusted root when resuming chats", {
+test("official per-thread CUA overrides preserve the trusted root and confirmation policy when resuming chats", {
   skip: !process.env.CODEX_SIGNED_EXTRACTED_APP,
 }, async () => {
   const chunks = signedChunks();
@@ -191,14 +198,20 @@ test("official per-thread CUA overrides carry the trusted root when resuming cha
   const trustedServicesKey = trustedServicesConstant(chunks, builderServices[1]);
   assert.equal(trustedServicesKey, "NODE_REPL_TRUSTED_SERVICES");
   const resume = resumeHarness(patched, trustedServicesKey);
+  const confirmationPolicy = { example: false };
   for (const instructions of [true, false]) {
     for (const surfaces of [["computer"], ["browser"], ["browser", "computer"]]) {
       const cua = await resume({
-        browserBackends: ["iab"], desktopFeatureAvailability: { deferCuaTools: false },
+        browserBackends: ["iab"],
+        desktopFeatureAvailability: { deferCuaTools: false, omitCuaConfirmationPolicyBySku: confirmationPolicy },
         cuaReplSurfaces: surfaces, codexLinuxCuaPluginRoot: "/trusted-plugin",
       }, { instructions });
       assert.equal(cua.enabled, true);
       assert.equal(cua.env.CUA_REPL_ENABLED_SURFACES, surfaces.join(","));
+      assert.deepEqual(JSON.parse(cua.env.CUA_REPL_OMIT_CONFIRMATION_POLICY), confirmationPolicy);
+      const allowlist = cua.env[ENV_ALLOWLIST].split(",");
+      assert.ok(allowlist.includes("EXISTING_KEY"));
+      assert.ok(allowlist.includes("CUA_REPL_OMIT_CONFIRMATION_POLICY"));
       assert.equal(cua.env.CODEX_LINUX_CUA_HOST_SOCKET, "/runtime/cua.sock");
       assert.equal(cua.env.NODE_REPL_JS_BANNER,
         'await import("@oai/cua/tinyskyAlt");await(await import("/trusted-plugin/scripts/native-client.mjs")).installLinuxComputerUse(cua);');
