@@ -61,8 +61,8 @@ function trustedServicesConstant(chunks, exportName) {
 function resumeHarness(source, trustedServicesKey) {
   const builder = only(source, new RegExp(
     `function (${IDENT})\\(\\{browserBackends:(${IDENT}),deferTools:${IDENT},` +
-    `(?:omitCuaConfirmationPolicyBySku:${IDENT},)?surfaces:${IDENT},` +
-    `nodeRepl:${IDENT},accessBootstrapPath:(${IDENT})\\}`,
+    `confirmationPolicyConfig:${IDENT}="\\{\\}",omitCuaConfirmationPolicyBySku:${IDENT},surfaces:${IDENT},` +
+    `nodeRepl:${IDENT},sharedPlugin:${IDENT}=!1\\}`,
     "g",
   ));
   const call = only(source, new RegExp(
@@ -75,7 +75,7 @@ function resumeHarness(source, trustedServicesKey) {
     "g",
   ));
   const cache = only(resumeSource, new RegExp(
-    `(${IDENT})=${local[1]}\\?await (${IDENT})\\(${local[2]},\\{waitForReconcile:!1\\}\\):null`,
+    `(${IDENT})=${local[1]}\\?await (${IDENT})\\(${local[2]},\\{waitForReconcile:${IDENT}\\.browserUseTinysky\\}\\):null`,
     "g",
   ));
   const features = only(resumeSource, new RegExp(
@@ -166,7 +166,7 @@ function resumeHarness(source, trustedServicesKey) {
   vm.createContext(globals);
   const sharedResume = vm.runInContext(`${buildSource}\n(${resumeSource})`, globals);
   return async (selectionValue, { enabled = true, instructions = true } = {}) => {
-    cached = { selection: selectionValue, cuaReplEnabled: enabled };
+    cached = { selection: selectionValue, cuaReplEnabled: enabled, confirmationPolicyConfig: "{}" };
     instructionsAvailable = instructions;
     const result = await sharedResume({
       appServerConnection: {
@@ -191,7 +191,7 @@ test("official per-thread CUA overrides preserve the trusted root and confirmati
   assert.doesNotThrow(() => new vm.Script(patched));
   const builderStart = patched.search(new RegExp(
     `function ${IDENT}\\(\\{browserBackends:${IDENT},deferTools:${IDENT},` +
-    `(?:omitCuaConfirmationPolicyBySku:${IDENT},)?surfaces:`,
+    `confirmationPolicyConfig:${IDENT}="\\{\\}",omitCuaConfirmationPolicyBySku:${IDENT},surfaces:`,
   ));
   const builderServices = only(owner(patched, builderStart),
     new RegExp(`\\[${IDENT}\\.(${IDENT})\\]:JSON\\.stringify\\(${IDENT}\\)`, "g"));

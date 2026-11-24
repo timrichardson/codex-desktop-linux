@@ -119,78 +119,6 @@ function rootPattern(source) {
   return escapeRegExp(source).replace(escapeRegExp(ROOT_PLACEHOLDER), `(?<pluginRoot>${ID})`);
 }
 
-function lifecycleContract(source, builder, syncSource) {
-  const owner = uniqueMatch(syncSource, new RegExp(`^(?:async )?function (?<name>${ID})\\((?<argument>${ID})\\)\\{`, "g"),
-    "expected one plugin synchronization owner");
-  requireUsages(source, builder, 3); // declaration, plugin synchronization, thread configuration
-  const reloads = [...source.matchAll(new RegExp(
-    `(?<![\\w$.#])${escapeRegExp(owner.groups.name)}\\(\\{\\.\\.\\.this\\.options,reloadUserConfig:!1\\}\\)`, "g",
-  ))];
-  if (reloads.length > 1) throw drift("unexpected plugin resynchronization consumers");
-  requireUsages(source, owner.groups.name, 2 + reloads.length);
-  const inlineSelection = [...syncSource.matchAll(new RegExp(
-    `,\\{selection:(?<selection>${ID}),cuaReplEnabled:${ID}\\}\\}\\)\\(${ID}\\)\\)`, "g",
-  ))];
-  if (inlineSelection.length === 1) {
-    const syncCall = uniqueMatch(syncSource, new RegExp(
-      `Object\\.assign\\(${ID},${escapeRegExp(builder)}\\(\\{\\.\\.\\.(?<argument>${ID}),accessBootstrapPath:${ID}\\}(?:,${ID})?\\)\\)`, "g",
-    ), "expected one inline plugin synchronization builder call");
-    const resume = uniqueMatch(source, new RegExp(
-      `(?<![\\w$.#])${escapeRegExp(builder)}\\(\\{browserBackends:(?<selection>${ID})\\.browserBackends,` +
-      `deferTools:\\k<selection>\\.desktopFeatureAvailability\\.deferCuaTools,` +
-      `(?:omitCuaConfirmationPolicyBySku:\\k<selection>\\.desktopFeatureAvailability\\.omitCuaConfirmationPolicyBySku,)?` +
-      `surfaces:\\k<selection>\\.cuaReplSurfaces,` +
-      `nodeRepl:${ID}\\}(?<root>,\\k<selection>\\.${ROOT_KEY})?\\)`, "g"),
-    "expected one thread configuration builder call");
-    return {
-      version: 2,
-      argument: syncCall.groups.argument,
-      selection: inlineSelection[0].groups.selection,
-      sync: { groups: { context: null } },
-      resume,
-    };
-  }
-  const sync = uniqueMatch(source, new RegExp(
-    `(?<enabled>${ID})=await ${escapeRegExp(owner.groups.name)}\\(\\{browserBackends:${ID},deferTools:${ID}\\.deferCuaTools,` +
-    `surfaces:${ID},codexHome:${ID},marketplaceName:${ID},marketplaces:${ID},nodeRepl:${ID}\\?void 0:${ID}` +
-    `(?<context>,${CONTEXT_KEY}:(?<selection>${ID}))?\\}\\)`, "g"), "expected one cached plugin synchronization call");
-  const syncOwner = enclosingFunction(source, sync.index);
-  if (syncOwner == null) throw drift("expected a plugin synchronization owner");
-  const syncOwnerSource = source.slice(syncOwner.start, syncOwner.end);
-  const cached = uniqueMatch(syncOwnerSource, new RegExp(
-    `(?:return |,)\\{selection:(?<selection>${ID}),cuaReplEnabled:${escapeRegExp(sync.groups.enabled)}\\}`, "g"),
-  "expected synchronized selection to be cached with CUA enabled state");
-  uniqueMatch(syncOwnerSource, new RegExp(`(?:let |,)${escapeRegExp(cached.groups.selection)}=`, "g"),
-    "expected cached selection to belong to plugin initialization");
-  const resume = uniqueMatch(source, new RegExp(
-    `(?<![\\w$.#])${escapeRegExp(builder)}\\(\\{browserBackends:(?<selection>${ID})\\.browserBackends,` +
-    `deferTools:\\k<selection>\\.desktopFeatureAvailability\\.deferCuaTools,` +
-    `(?:omitCuaConfirmationPolicyBySku:\\k<selection>\\.desktopFeatureAvailability\\.omitCuaConfirmationPolicyBySku,)?` +
-    `surfaces:\\k<selection>\\.cuaReplSurfaces,` +
-    `nodeRepl:${ID}\\}(?<root>,\\k<selection>\\.${ROOT_KEY})?\\)`, "g"),
-  "expected one thread configuration builder call");
-  const resumeOwner = enclosingFunction(source, resume.index);
-  if (resumeOwner == null) throw drift("expected a thread configuration owner");
-  const resumeSource = source.slice(resumeOwner.start, resumeOwner.end);
-  const selection = escapeRegExp(resume.groups.selection);
-  uniqueMatch(resumeSource, new RegExp(
-    `(?<cached>${ID})=${ID}\\.browserUseTinysky\\?${ID}:null,` +
-    `${ID}=${ID}\\?await ${ID}\\.getAuthenticatedPrincipal\\(\\)\\.catch\\(\\(\\)=>null\\):null,` +
-    `${selection}=\\k<cached>\\?\\.selection\\?\\?await ${ID}\\(`, "g"),
-  "expected thread configuration to reuse the cached selection");
-  // The per-thread selection may only be widened by copying the cached
-  // selection, which keeps the published trusted root.
-  const reassignments = [...resumeSource.matchAll(new RegExp(`(?<![\\w$.#])${selection}=(?!=)`, "g"))];
-  const copies = [...resumeSource.matchAll(new RegExp(`(?<![\\w$.#])${selection}=\\{\\.\\.\\.${selection},`, "g"))];
-  if (reassignments.length !== 1 + copies.length) {
-    throw drift("thread configuration replaces the cached selection");
-  }
-  if (sync.groups.context != null && sync.groups.selection !== cached.groups.selection) {
-    throw drift("plugin root receiver is not the cached selection");
-  }
-  return { version: 1, argument: owner.groups.argument, sync, resume, selection: cached.groups.selection };
-}
-
 function enclosingFunction(source, targetIndex) {
   const functions = /(?:async )?function [A-Za-z_$][\w$]*\([^)]*\)\{/gu;
   let owner = null;
@@ -235,166 +163,159 @@ function applyUnifiedComputerUsePatch(chunk) {
 }
 
 function applyUnifiedComputerUseModulePatch(source) {
-  const match = uniqueMatch(source, selectorPattern(), "expected one native surface selector");
-  const { native, ready, runtime, features, legacy, mode, modeValue, linux, modeLinux } = match.groups;
+  const selector = uniqueMatch(source, selectorPattern(), "expected one native surface selector");
+  const { native, ready, runtime, features, legacy, mode, modeValue, linux, modeLinux } = selector.groups;
   if (Boolean(linux) !== Boolean(modeLinux)) throw drift("partial native selector patch");
-  // The signed package shares a config builder between plugin synchronization
-  // and per-thread configuration. Publish synchronization's verified root in
-  // its cached selection, then pass that context through both builder calls.
+
+  // The current CUA builder is shared by plugin synchronization, executor
+  // plugin copies, and resumed threads. Every caller must supply its own root.
   const builder = uniqueMatch(source, new RegExp(
-    `function (?<builder>[\\w$]+)\\(\\{browserBackends:(?<backends>[\\w$]+),deferTools:(?<defer>[\\w$]+),` +
-      `(?:omitCuaConfirmationPolicyBySku:(?<omitPolicy>[\\w$]+),)?` +
-      `surfaces:(?<surfaces>[\\w$]+),nodeRepl:(?<nodeRepl>[\\w$]+),` +
-      `accessBootstrapPath:(?<accessBootstrapPath>[\\w$]+)\\}(?<rootParam>,(?<pluginRoot>[\\w$]+))?\\)\\{`,
-    "g",
-  ), "expected one native config builder");
-  const builderOwner = enclosingFunction(source, builder.index);
-  if (builderOwner == null || builderOwner.start !== builder.index) throw drift("expected one native config builder");
-  const builderSource = source.slice(builderOwner.start, builderOwner.end);
-  const { surfaces, nodeRepl } = builder.groups;
-  const currentServices = [...builderSource.matchAll(new RegExp(
-    `${surfaces}\\.includes\\("computer"\\)&&\\((?<services>[\\w$]+)\\.sky="@oai/sky/service"\\)`, "g"))];
-  const patchedServices = [...builderSource.matchAll(new RegExp(
-    `${surfaces}\\.includes\\("computer"\\)&&\\((?<services>[\\w$]+)\\.sky=` +
-      `${rootPattern(pluginFile(ROOT_PLACEHOLDER, "native-service.mjs"))}\\)`, "g"))];
-  // Optional audio environment block; carried through unchanged.
-  const audioEnvironmentPattern =
-    `(?<audio>\\.\\.\\.${nodeRepl}\\?\\.env\\.SKY_[A-Z_]+==="1"\\?\\{` +
+    `function (?<name>${ID})\\(\\{browserBackends:${ID},deferTools:${ID},` +
+    `confirmationPolicyConfig:${ID}="\\{\\}",omitCuaConfirmationPolicyBySku:${ID},` +
+    `surfaces:(?<surfaces>${ID}),nodeRepl:(?<node>${ID}),sharedPlugin:${ID}=!1\\}` +
+    `(?<rootParam>,(?<root>${ID}))?\\)\\{`, "g"), "expected one native config builder");
+  const owner = enclosingFunction(source, builder.index);
+  if (owner == null || owner.start !== builder.index) throw drift("expected native builder owner");
+  const body = source.slice(owner.start, owner.end);
+  requireUsages(body, "require", builder.groups.rootParam ? 2 : 0);
+  const { surfaces, node } = builder.groups;
+  const service = uniqueMatch(body, new RegExp(
+    `${surfaces}\\.includes\\("computer"\\)&&\\((?<services>${ID})\\.sky=` +
+    `(?<value>"@oai/sky/service"|${rootPattern(pluginFile(ROOT_PLACEHOLDER, "native-service.mjs"))})\\)`, "g"),
+  "expected one trusted service selector");
+  const env = uniqueMatch(body, new RegExp(
+    `\\{(?<prefix>\\.\\.\\.${node}\\?\\.env,(?:[^{}]|\\{[^{}]*\\}){0,500}?)` +
+    `CUA_REPL_ENABLED_SURFACES:${surfaces}\\.join\\(","\\),` +
+    `(?<injected>CODEX_LINUX_CUA_HOST_SOCKET:process\\.env\\.CODEX_LINUX_CUA_HOST_SOCKET,` +
+    `NODE_REPL_JS_BANNER:${rootPattern(bannerExpression(ROOT_PLACEHOLDER))},)?` +
+    `(?<audio>\\.\\.\\.${node}\\?\\.env\\.SKY_ENABLE_AUDIO==="1"\\?\\{` +
     `SKY_ENABLE_AUDIO:${surfaces}\\.includes\\("computer"\\)\\?"1":"0",` +
-    `[^{}]*\\}:\\{\\},)`;
-  const environmentPrefix =
-    `\\{(?<prefix>\\.\\.\\.${nodeRepl}\\?\\.env,(?:[^{}]|\\{[^{}]*\\}){0,500}?)` +
-    `CUA_REPL_ENABLED_SURFACES:${surfaces}\\.join\\(","\\),`;
-  const servicesEnvironment = `\\[(?<constants>[\\w$]+)\\.(?<constant>[\\w$]+)\\]:JSON\\.stringify\\((?<services>[\\w$]+)\\)`;
-  const currentBanners = [...builderSource.matchAll(new RegExp(
-    environmentPrefix + audioEnvironmentPattern + servicesEnvironment, "g"))];
-  const patchedBanners = [...builderSource.matchAll(new RegExp(
-    environmentPrefix + "CODEX_LINUX_CUA_HOST_SOCKET:process\\.env\\.CODEX_LINUX_CUA_HOST_SOCKET," +
-      `NODE_REPL_JS_BANNER:${rootPattern(bannerExpression(ROOT_PLACEHOLDER))},` +
-      audioEnvironmentPattern + servicesEnvironment, "g"))];
-  // The packaged cua-repl instructions path rebuilds the environment but keeps
-  // caller-provided trusted services and banner; anything else drops the bridge.
-  const bannerKeys = builderSource.split("NODE_REPL_JS_BANNER:").length - 1;
-  const serviceKeys = builderSource.split("NODE_REPL_TRUSTED_SERVICES:").length - 1;
-  const bannerFallback = [...builderSource.matchAll(new RegExp(
-    `NODE_REPL_JS_BANNER:(${ID})\\.NODE_REPL_JS_BANNER\\?\\?`, "g"))];
-  const serviceFallback = [...builderSource.matchAll(new RegExp(
-    `NODE_REPL_TRUSTED_SERVICES:(${ID})\\.NODE_REPL_TRUSTED_SERVICES\\?\\?`, "g"))];
-  if (bannerFallback.length !== 1 || serviceFallback.length !== 1 || serviceKeys !== 1 ||
-      bannerKeys !== 1 + patchedBanners.length) {
-    throw drift("packaged cua-repl environment no longer preserves the native bridge");
+    `[^{}]*\\}:\\{\\},)\\[(?<constants>${ID})\\.(?<constant>${ID})\\]:JSON\\.stringify\\(${escapeRegExp(service.groups.services)}\\)`,
+    "g"), "expected one native environment");
+  for (const key of ["NODE_REPL_JS_BANNER", "NODE_REPL_TRUSTED_SERVICES"]) {
+    const fallback = new RegExp(`${key}:(${ID})\\.${key}\\?\\?`, "g");
+    if ([...body.matchAll(fallback)].length !== 1 ||
+        body.split(`${key}:`).length - 1 !== 1 + (key === "NODE_REPL_JS_BANNER" && env.groups.injected ? 1 : 0)) {
+      throw drift("packaged environment no longer preserves the native bridge");
+    }
   }
-  if (/(?<![\w$.#])require(?![\w$]|\()/.test(builderSource)) {
-    throw drift("native config builder shadows require");
+  const sync = uniqueMatch(source, new RegExp(
+    `async function (?<name>${ID})\\((?<root>${ID}),(?<arg>${ID})(?<rootParam>,(?<trusted>${ID})=\\k<root>)?\\)\\{let ${ID}=${ID}\\(\\)\\.join\\(\\k<root>,"\\.mcp\\.json"\\)`, "g"),
+  "expected one plugin synchronization writer");
+  const syncOwner = enclosingFunction(source, sync.index);
+  if (syncOwner == null || syncOwner.start !== sync.index) throw drift("expected synchronization writer owner");
+  const syncBody = source.slice(syncOwner.start, syncOwner.end);
+  const syncBuilder = uniqueMatch(syncBody, new RegExp(
+    `Object\\.assign\\(${ID}\\.mcpServers\\.cua_repl,${escapeRegExp(builder.groups.name)}` +
+    `\\(\\{\\.\\.\\.${escapeRegExp(sync.groups.arg)},sharedPlugin:!0\\}(?<root>,${escapeRegExp(sync.groups.trusted ?? sync.groups.root)})?\\)\\)`, "g"),
+  "expected synchronization writer to call builder with plugin root");
+  requireUsages(source, builder.groups.name, 3);
+  requireUsages(source, sync.groups.name, 3); // declaration, installed plugin, copied executor plugin
+  // The executor copies the plugin to a staging directory and then renames it.
+  // Embed the final path, not the staging path which disappears on promotion.
+  const executor = uniqueMatch(source, new RegExp(
+    `(?<stage>${ID})=await \\(0,${ID}\\.mkdtemp\\)\\(${ID}\\(\\)\\.join\\(${ID},"\\.staging-"\\)\\);try\\{` +
+    `await \\(0,${ID}\\.cp\\)\\(${ID}\\.path,\\k<stage>,\\{recursive:!0\\}\\),` +
+    `await ${escapeRegExp(sync.groups.name)}\\(\\k<stage>,(?<config>${ID})(?<root>,(?<destination>${ID}))?\\);` +
+    `try\\{await \\(0,${ID}\\.rename\\)\\(\\k<stage>,(?<final>${ID})\\)`, "g"),
+  "expected executor plugin staging and promotion");
+  if (executor.groups.root && executor.groups.destination !== executor.groups.final) throw drift("wrong executor plugin destination");
+
+  const initialize = uniqueMatch(source, new RegExp(
+    `(?<root>${ID})=\\(0,${ID}\\.${ID}\\)\\(\\{codexHome:(?<arg>${ID})\\.codexHome,` +
+    `localVersion:(?<plugin>${ID})\\.plugin\\.localVersion,marketplaceName:\\k<plugin>\\.marketplace\\.name,` +
+    `pluginName:\\k<plugin>\\.plugin\\.name\\}\\);return ` +
+    `(?<publish>\\k<arg>\\.${CONTEXT_KEY}\\.${ROOT_KEY}=\\k<root>,)?` +
+    `await ${escapeRegExp(sync.groups.name)}\\(\\k<root>,\\k<arg>\\),null!=\\k<arg>\\.nodeRepl&&` +
+    `\\k<arg>\\.surfaces\\.length>0\\}\\(\\{\\.\\.\\.(?<launch>${ID}),codexHome:(?<home>${ID}),` +
+    `marketplaceName:(?<market>${ID}),marketplaces:${ID}(?<context>,${CONTEXT_KEY}:(?<selection>${ID}))?\\}\\)`, "g"),
+  "expected verified plugin root and synchronization");
+  const installedCheck = new RegExp(
+    `let ${escapeRegExp(initialize.groups.plugin)}=${ID}\\(\\{marketplaceName:${escapeRegExp(initialize.groups.arg)}\\.marketplaceName,` +
+    `marketplaces:${escapeRegExp(initialize.groups.arg)}\\.marketplaces,pluginName:${ID}\\.${ID}\\}\\);` +
+    `if\\(!${escapeRegExp(initialize.groups.plugin)}\\?\\.plugin\\.installed\\)return!1;let $`, "g");
+  if (![...source.slice(Math.max(0, initialize.index - 400), initialize.index).matchAll(installedCheck)].length) {
+    throw drift("expected installed plugin metadata before root resolution");
   }
-  const callPattern = new RegExp(
-    `Object\\.assign\\([\\w$]+,${escapeRegExp(builder.groups.builder)}\\(\\{\\.\\.\\.(?<argument>[\\w$]+),` +
-      `accessBootstrapPath:(?<accessBootstrapPath>[\\w$]+)\\}(?<rootArg>,(?<pluginRoot>[\\w$]+))?\\)\\)`,
-    "g",
-  );
-  const calls = [...source.matchAll(callPattern)];
-  const callOwner = calls.length === 1 ? enclosingFunction(source, calls[0].index) : null;
-  const callOwnerSource = callOwner == null ? "" : source.slice(callOwner.start, callOwner.end);
-  const pluginRoots = [...callOwnerSource.matchAll(new RegExp(
-    `${ID}=${ID}\\(\\)\\.join\\((?<pluginRoot>${ID}),"\\.mcp\\.json"\\)`, "g"))];
-  const lifecycle = lifecycleContract(source, builder.groups.builder, callOwnerSource);
-  const serviceCurrent = currentServices.length === 1 && patchedServices.length === 0;
-  const servicePatched = currentServices.length === 0 && patchedServices.length === 1;
-  const bannerCurrent = currentBanners.length === 1 && patchedBanners.length === 0;
-  const bannerPatched = currentBanners.length === 0 && patchedBanners.length === 1;
-  const current = !linux && builder.groups.rootParam == null && calls.length === 1 &&
-    calls[0].groups.rootArg == null && serviceCurrent && bannerCurrent &&
-    (lifecycle.version === 2 || lifecycle.sync.groups.context == null) && lifecycle.resume.groups.root == null;
-  const patched = Boolean(linux) && builder.groups.rootParam != null && calls.length === 1 &&
-    calls[0].groups.rootArg != null && servicePatched && bannerPatched &&
-    (lifecycle.version === 2 || lifecycle.sync.groups.context != null) && lifecycle.resume.groups.root != null;
-  if (!current && !patched) throw drift("expected one native trusted service selector");
-  const service = current ? currentServices[0] : patchedServices[0];
-  if (pluginRoots.length !== 1) throw drift("changed plugin cache relationship");
-  const root = pluginRoots[0];
-  const argument = lifecycle.argument;
-  uniqueMatch(callOwnerSource, new RegExp(
-    `${escapeRegExp(root.groups.pluginRoot)}=\\(0,${ID}\\.${ID}\\)\\(\\{codexHome:${escapeRegExp(argument)}\\.codexHome,` +
-    `localVersion:(?<plugin>${ID})\\.plugin\\.localVersion,marketplaceName:\\k<plugin>\\.marketplace\\.name,pluginName:\\k<plugin>\\.plugin\\.name\\}\\)`, "g"),
-  "expected plugin root derived from verified installed plugin metadata");
-  const publishRoot = lifecycle.version === 2
-    ? `${lifecycle.selection}.${ROOT_KEY}=${root.groups.pluginRoot};`
-    : `${argument}.${CONTEXT_KEY}.${ROOT_KEY}=${root.groups.pluginRoot};`;
-  const banner = current ? currentBanners[0] : patchedBanners[0];
-  if (banner.groups.services !== service.groups.services) throw drift("changed native banner relationship");
-  if (patched && (service.groups.pluginRoot !== builder.groups.pluginRoot ||
-      banner.groups.pluginRoot !== builder.groups.pluginRoot ||
-      calls[0].groups.pluginRoot !== root.groups.pluginRoot)) {
-    throw drift("changed native service path relationship");
+  const initOwner = enclosingFunction(source, initialize.index);
+  if (initOwner == null) throw drift("expected initialization owner");
+  const initBody = source.slice(initOwner.start, initOwner.end);
+  const cached = uniqueMatch(initBody, new RegExp(
+    `\\{selection:(?<selection>${ID}),cuaReplEnabled:${ID},executorLaunch:${ID},confirmationPolicyConfig:${ID}\\}`, "g"),
+  "expected cached selection and executor launch");
+  const selection = cached.groups.selection;
+  uniqueMatch(initBody, new RegExp(
+    `\\{codexHome:${escapeRegExp(initialize.groups.home)},marketplaceName:${escapeRegExp(initialize.groups.market)},` +
+    `runtimePaths:${ID},browserBackends:${ID},cuaReplSurfaces:${ID}\\}=${escapeRegExp(selection)}`, "g"),
+  "expected synchronization to use cached selection");
+  if (initialize.groups.context && initialize.groups.selection !== selection) throw drift("wrong cached root receiver");
+
+  const resume = uniqueMatch(source, new RegExp(
+    `(?<![\\w$.#])${escapeRegExp(builder.groups.name)}\\(\\{browserBackends:(?<selection>${ID})\\.browserBackends,` +
+    `deferTools:\\k<selection>\\.desktopFeatureAvailability\\.deferCuaTools,` +
+    `confirmationPolicyConfig:${ID}\\.confirmationPolicyConfig,` +
+    `omitCuaConfirmationPolicyBySku:\\k<selection>\\.desktopFeatureAvailability\\.omitCuaConfirmationPolicyBySku,` +
+    `surfaces:\\k<selection>\\.cuaReplSurfaces,nodeRepl:${ID}\\}` +
+    `(?<root>,\\k<selection>\\.${ROOT_KEY})?\\)`, "g"), "expected one thread configuration builder call");
+  const resumeOwner = enclosingFunction(source, resume.index);
+  if (resumeOwner == null) throw drift("expected thread configuration owner");
+  const resumeBody = source.slice(resumeOwner.start, resumeOwner.end);
+  const resumeSelection = escapeRegExp(resume.groups.selection);
+  uniqueMatch(resumeBody, new RegExp(
+    `(?<cached>${ID})=${ID}\\.browserUseTinysky\\?${ID}:null,` +
+    `${ID}=${ID}\\?await ${ID}\\.getAuthenticatedPrincipal\\(\\)\\.catch\\(\\(\\)=>null\\):null,` +
+    `${resumeSelection}=\\k<cached>\\?\\.selection\\?\\?await ${ID}\\(`, "g"),
+  "expected thread configuration to reuse cached selection");
+  const reassignments = [...resumeBody.matchAll(new RegExp(`(?<![\\w$.#])${resumeSelection}=(?!=)`, "g"))];
+  const copies = [...resumeBody.matchAll(new RegExp(`(?<![\\w$.#])${resumeSelection}=\\{\\.\\.\\.${resumeSelection},`, "g"))];
+  if (reassignments.length !== 1 + copies.length) throw drift("thread configuration replaces cached selection");
+
+  const servicePatched = service.groups.pluginRoot != null;
+  const bannerPatched = env.groups.injected != null;
+  const patched = Boolean(linux);
+  if ([servicePatched, bannerPatched, Boolean(builder.groups.rootParam), Boolean(syncBuilder.groups.root),
+    Boolean(initialize.groups.publish), Boolean(initialize.groups.context), Boolean(resume.groups.root),
+    Boolean(sync.groups.rootParam), Boolean(executor.groups.root)].some(value => value !== patched)) {
+    throw drift("partial trusted root propagation");
   }
-  const completePropagation = callOwnerSource.split(publishRoot).length === 2 &&
-    callOwnerSource.includes(publishRoot + calls[0][0]) &&
-    builderSource.startsWith(builder[0] + rootGuard(builder.groups.pluginRoot));
-  if ((current && callOwnerSource.includes(publishRoot)) || (patched && !completePropagation)) {
-    throw drift("incomplete trusted root propagation");
+  if (patched) {
+    if (builder.groups.root !== service.groups.pluginRoot || builder.groups.root !== env.groups.pluginRoot ||
+        !body.startsWith(builder[0] + rootGuard(builder.groups.root))) throw drift("changed trusted root relationship");
+    return source;
   }
-  if (patched) return source;
-  const pluginRoot = root.groups.pluginRoot;
-  // Caller and helper have independent minified scopes. A caller alias can be
-  // an existing destructured parameter or local in the helper. Use a fresh
-  // helper binding, including nested scopes that capture the injected value.
-  const builderRoot = freshBuilderRoot(builderSource);
+  const builderRoot = freshBuilderRoot(body);
+  const syncRoot = freshBuilderRoot(syncBody);
   const edits = [
-    {
-      index: match.index,
-      length: match[0].length,
-      replacement:
-        `${native}=${ready}&&${features}.computerUse&&${legacy}.enabled&&("win32"===${runtime}.platform||"darwin"===${runtime}.platform&&null!=${legacy}.paths.serviceAppPath)` +
-        `||${ready}&&"linux"===${runtime}.platform&&${features}.computerUse&&${legacy}.enabled,` +
-        `${mode}="linux"===${runtime}.platform?${native}:${modeValue}`,
-    },
-    {
-      index: builderOwner.start + service.index,
-      length: service[0].length,
-      replacement: `${surfaces}.includes("computer")&&(${service.groups.services}.sky=${pluginFile(builderRoot, "native-service.mjs")})`,
-    },
-    {
-      index: builderOwner.start + banner.index,
-      length: banner[0].length,
-      replacement:
-        `{${banner.groups.prefix}CUA_REPL_ENABLED_SURFACES:${surfaces}.join(","),` +
-        "CODEX_LINUX_CUA_HOST_SOCKET:process.env.CODEX_LINUX_CUA_HOST_SOCKET," +
-        `NODE_REPL_JS_BANNER:${bannerExpression(builderRoot)},` +
-        banner.groups.audio +
-        `[${banner.groups.constants}.${banner.groups.constant}]:JSON.stringify(${banner.groups.services})`,
-    },
-    {
-      index: builder.index + builder[0].length - 2,
-      length: 1,
-      replacement: `,${builderRoot})`,
-    },
-    {
-      index: builder.index + builder[0].length,
-      length: 0,
-      replacement: rootGuard(builderRoot),
-    },
-    {
-      index: calls[0].index,
-      length: calls[0][0].length,
-      replacement: publishRoot + calls[0][0].slice(0, -2) + `,${pluginRoot}` + calls[0][0].slice(-2),
-    },
-    ...(lifecycle.version === 1 ? [{
-      index: lifecycle.sync.index,
-      length: lifecycle.sync[0].length,
-      replacement: lifecycle.sync[0].slice(0, -2) + `,${CONTEXT_KEY}:${lifecycle.selection}})`,
-    }] : []),
-    {
-      index: lifecycle.resume.index,
-      length: lifecycle.resume[0].length,
-      replacement: lifecycle.resume[0].slice(0, -1) + `,${lifecycle.resume.groups.selection}.${ROOT_KEY})`,
-    },
+    { index: selector.index, length: selector[0].length, replacement:
+      `${native}=${ready}&&${features}.computerUse&&${legacy}.enabled&&("win32"===${runtime}.platform||"darwin"===${runtime}.platform&&null!=${legacy}.paths.serviceAppPath)` +
+      `||${ready}&&"linux"===${runtime}.platform&&${features}.computerUse&&${legacy}.enabled,` +
+      `${mode}="linux"===${runtime}.platform?${native}:${modeValue}` },
+    { index: owner.start + service.index, length: service[0].length, replacement:
+      `${surfaces}.includes("computer")&&(${service.groups.services}.sky=${pluginFile(builderRoot, "native-service.mjs")})` },
+    { index: owner.start + env.index, length: env[0].length, replacement:
+      `{${env.groups.prefix}CUA_REPL_ENABLED_SURFACES:${surfaces}.join(","),` +
+      `CODEX_LINUX_CUA_HOST_SOCKET:process.env.CODEX_LINUX_CUA_HOST_SOCKET,` +
+      `NODE_REPL_JS_BANNER:${bannerExpression(builderRoot)},${env.groups.audio}` +
+      `[${env.groups.constants}.${env.groups.constant}]:JSON.stringify(${service.groups.services})` },
+    { index: builder.index + builder[0].length - 2, length: 1, replacement: `,${builderRoot})` },
+    { index: builder.index + builder[0].length, length: 0, replacement: rootGuard(builderRoot) },
+    { index: sync.index + sync[0].indexOf("){"), length: 0, replacement: `,${syncRoot}=${sync.groups.root}` },
+    { index: syncOwner.start + syncBuilder.index, length: syncBuilder[0].length,
+      replacement: syncBuilder[0].slice(0, -2) + `,${syncRoot}` + syncBuilder[0].slice(-2) },
+    { index: executor.index, length: executor[0].length, replacement: executor[0].replace(
+      `${sync.groups.name}(${executor.groups.stage},${executor.groups.config})`,
+      `${sync.groups.name}(${executor.groups.stage},${executor.groups.config},${executor.groups.final})`) },
+    { index: initialize.index, length: initialize[0].length, replacement: initialize[0]
+      .replace(`;return await `, `;return ${initialize.groups.arg}.${CONTEXT_KEY}.${ROOT_KEY}=${initialize.groups.root},await `)
+      .replace(/\}\)$/, `,${CONTEXT_KEY}:${selection}})`) },
+    { index: resume.index, length: resume[0].length,
+      replacement: resume[0].slice(0, -1) + `,${resume.groups.selection}.${ROOT_KEY})` },
   ];
-  let patchedSource = source;
-  for (const edit of edits.sort((left, right) => right.index - left.index)) {
-    patchedSource = patchedSource.slice(0, edit.index) + edit.replacement +
-      patchedSource.slice(edit.index + edit.length);
+  let output = source;
+  for (const edit of edits.sort((a, b) => b.index - a.index)) {
+    output = output.slice(0, edit.index) + edit.replacement + output.slice(edit.index + edit.length);
   }
-  return patchedSource;
+  return output;
 }
 
 module.exports = { applyUnifiedComputerUsePatch };
