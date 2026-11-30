@@ -398,44 +398,26 @@ function hasLinuxRemoteMobileLocalAppServerRemoteControlPatch(source) {
 }
 
 function applyLinuxRemoteMobileAppServerRemoteControlExtractedAppPatch(extractedDir) {
-  const mainProcess = findMainProcessChunks(extractedDir);
-  if (mainProcess == null) {
-    const reason = `missing main-process chunks in ${path.join(extractedDir, ".vite", "build")}`;
-    console.warn(`WARN: Could not find app-server launch bundle - skipping remote mobile app-server remote-control patch`);
+  // Owl's utility host owns the live server; bootstrap chunks retain a copy
+  // of the argument builder used by one-shot startup checks.
+  const filePath = path.join(extractedDir, ".vite", "build", "app-server-host.js");
+  if (!fs.existsSync(filePath)) {
+    const reason = "missing app-server utility-host bundle";
+    console.warn(
+      `WARN: ${reason} - skipping remote mobile app-server remote-control patch`,
+    );
     return { matched: 0, changed: 0, reason };
   }
-
-  const { buildDir, chunks: candidates } = mainProcess;
-
-  let matched = 0;
-  let changed = 0;
-  for (const candidate of candidates) {
-    const filePath = path.join(buildDir, candidate);
-    const source = fs.readFileSync(filePath, "utf8");
-    if (
-      !source.includes(REMOTE_MOBILE_APP_SERVER_BASE_ARGS_NEEDLE) &&
-      !source.includes(REMOTE_MOBILE_APP_SERVER_REMOTE_CONTROL_MARKER)
-    ) {
-      continue;
-    }
-    const patched = applyLinuxRemoteMobileAppServerRemoteControlPatch(source);
-    if (patched !== source) {
-      matched += 1;
-      fs.writeFileSync(filePath, patched, "utf8");
-      changed += 1;
-    } else if (hasLinuxRemoteMobileLocalAppServerRemoteControlPatch(source)) {
-      matched += 1;
-    }
+  const source = fs.readFileSync(filePath, "utf8");
+  const patched = applyLinuxRemoteMobileAppServerRemoteControlPatch(source);
+  if (!hasLinuxRemoteMobileLocalAppServerRemoteControlPatch(patched)) {
+    const reason = "incomplete app-server utility-host remote-control patch";
+    console.warn(`WARN: ${reason}`);
+    return { matched: 0, changed: 0, reason };
   }
-
-  if (matched === 0) {
-    const reason = "no local Desktop app-server base args found";
-    console.warn(
-      "WARN: Could not find local Desktop app-server base args - skipping remote mobile app-server remote-control patch",
-    );
-    return { matched, changed, reason };
-  }
-  return { matched, changed };
+  if (patched === source) return { matched: 1, changed: 0 };
+  fs.writeFileSync(filePath, patched, "utf8");
+  return { matched: 1, changed: 1 };
 }
 
 // Global-state key of the mobile setup completion flag (upstream
@@ -1151,23 +1133,20 @@ function applyLinuxRemoteMobileActiveStatusPatch(source) {
 // item/completed notifications until the thread is hydrated.
 function remoteMobileConversationHydrationGuardPattern({ patched = false, flags = "u" } = {}) {
   const I = DEVICE_KEY_IDENT;
-  const marker = patched
-    ? `/\\*${REMOTE_MOBILE_CONVERSATION_HYDRATION_MARKER}\\*/`
-    : "";
-  const hostGuard = patched
-    ? '!this\\.manager\\.isCloudHost&&"local"!==this\\.manager\\.getHostId\\(\\)\\|\\|'
-    : "!this\\.manager\\.isCloudHost\\|\\|";
-  const methodGuard = patched
-    ? `"turn/started"!==(?<notification>${I})\\.method&&"turn/completed"!==\\k<notification>\\.method&&` +
-      `\\("local"!==this\\.manager\\.getHostId\\(\\)\\|\\|` +
-      `"item/started"!==\\k<notification>\\.method&&"item/completed"!==\\k<notification>\\.method\\)`
-    : `"turn/started"!==(?<notification>${I})\\.method&&"turn/completed"!==\\k<notification>\\.method`;
+  const methods = patched
+    ? `(?:/\\*${REMOTE_MOBILE_CONVERSATION_HYDRATION_MARKER}\\*/)?` +
+      `\\("turn/started"===(?<notification>${I})\\.method\\|\\|"turn/completed"===\\k<notification>\\.method\\|\\|` +
+      `"local"===this\\.manager\\.getHostId\\(\\)&&\\("item/started"===\\k<notification>\\.method\\|\\|` +
+      `"item/completed"===\\k<notification>\\.method\\)\\)`
+    : `\\("turn/started"===(?<notification>${I})\\.method\\|\\|"turn/completed"===\\k<notification>\\.method\\)`;
+  const hosts = patched
+    ? `\\(!!this\\.manager\\.isCloudHost\\|\\|!!\\(0,(?<hostNamespace>${I})\\.(?<hostPredicate>${I})\\)\\(this\\.manager\\.getHostId\\(\\)\\)\\|\\|` +
+      `"local"===this\\.manager\\.getHostId\\(\\)\\)`
+    : `\\(!!this\\.manager\\.isCloudHost\\|\\|!!\\(0,(?<hostNamespace>${I})\\.(?<hostPredicate>${I})\\)\\(this\\.manager\\.getHostId\\(\\)\\)\\)`;
   return new RegExp(
     `return null!=(?<pending>${I})\\?\\(\\k<pending>\\.ignored\\.add\\((?<ignore>${I})\\),this\\.buffer\\.buffer\\((?<delivery>${I}),\\k<ignore>\\)\\):` +
-      `!\\(${marker}${hostGuard}${methodGuard}\\|\\|` +
-      `this\\.context\\.threadStore\\.conversations\\.has\\((?<conversation>${I})\\)\\|\\|` +
-      `this\\.context\\.threadStore\\.isConversationSuppressed\\(\\k<conversation>\\)\\)&&` +
-      `\\(this\\.beginDiscovery\\(\\k<conversation>,\\k<ignore>\\),this\\.buffer\\.buffer\\(\\k<delivery>,\\k<ignore>\\)\\)\\}`,
+      `${methods}&&${hosts}&&` +
+      `\\(this\\.beginDiscovery\\((?<conversation>${I}),\\k<ignore>\\),this\\.buffer\\.buffer\\(\\k<delivery>,\\k<ignore>\\)\\)\\}`,
     flags,
   );
 }
@@ -1218,15 +1197,13 @@ function applyLinuxRemoteMobileConversationHydrationPatch(source) {
   }
   if (contract.state === "patched") return source;
 
-  const { conversation, notification, pending, ignore, delivery } = contract.match.groups;
+  const { conversation, notification, pending, ignore, delivery, hostNamespace, hostPredicate } = contract.match.groups;
   const replacement =
     `return null!=${pending}?(${pending}.ignored.add(${ignore}),this.buffer.buffer(${delivery},${ignore})):` +
-    `!(/*${REMOTE_MOBILE_CONVERSATION_HYDRATION_MARKER}*/` +
-    '!this.manager.isCloudHost&&"local"!==this.manager.getHostId()||' +
-    `"turn/started"!==${notification}.method&&"turn/completed"!==${notification}.method&&` +
-    `("local"!==this.manager.getHostId()||"item/started"!==${notification}.method&&"item/completed"!==${notification}.method)||` +
-    `this.context.threadStore.conversations.has(${conversation})||` +
-    `this.context.threadStore.isConversationSuppressed(${conversation}))&&` +
+    `/*${REMOTE_MOBILE_CONVERSATION_HYDRATION_MARKER}*/` +
+    `("turn/started"===${notification}.method||"turn/completed"===${notification}.method||` +
+    `"local"===this.manager.getHostId()&&("item/started"===${notification}.method||"item/completed"===${notification}.method))&&` +
+    `(!!this.manager.isCloudHost||!!(0,${hostNamespace}.${hostPredicate})(this.manager.getHostId())||"local"===this.manager.getHostId())&&` +
     `(this.beginDiscovery(${conversation},${ignore}),this.buffer.buffer(${delivery},${ignore}))}`;
   return source.slice(0, contract.match.index) + replacement +
     source.slice(contract.match.index + contract.match[0].length);

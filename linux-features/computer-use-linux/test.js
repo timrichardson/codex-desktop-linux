@@ -110,9 +110,14 @@ test("staging extends the hidden unified plugin and invalidates the browser-only
     assert.equal(fs.existsSync(path.join(target, "scripts/native-service.mjs")), false);
   }
   fs.writeFileSync(mcpPath, originalMcp);
-  fs.writeFileSync(banner, 'await import("@oai/cua/new-setup");\n');
-  assert.throws(stage, /unexpected cua-repl banner/);
-  assert.equal(fs.readFileSync(path.join(target, ".codex-plugin/plugin.json"), "utf8"), originalManifest);
+  for (const changedBanner of ['await import("@oai/cua/new-setup");\n', 'await import("@oai/cua/tinyskyAlt");\nsetup();\n', null]) {
+    if (changedBanner === null) fs.rmSync(banner);
+    else fs.writeFileSync(banner, changedBanner);
+    assert.throws(stage, /unified.*contract/i);
+    assert.equal(fs.readFileSync(path.join(target, ".codex-plugin/plugin.json"), "utf8"), originalManifest);
+    assert.equal(fs.readFileSync(marketplacePath, "utf8"), marketplace);
+    assert.equal(fs.existsSync(path.join(target, "scripts/native-client.mjs")), false);
+  }
   fs.writeFileSync(banner, 'await import("@oai/cua/tinyskyAlt");\n');
   stage();
   assert.ok(fs.existsSync(path.join(target, "bin/codex-computer-use-indicator")));
