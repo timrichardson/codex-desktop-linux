@@ -1,18 +1,24 @@
 "use strict";
 
+const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
+
 const APPSHOT_HELPER_MARKER = "codexLinuxAppshotStartCapture";
 const APPSHOT_AVAILABILITY_MARKER = "codexLinuxAppshotsPlatformAvailable";
 const IDENT = "[A-Za-z_$][\\w$]*";
 // The AppShots account atom and exported host check share this platform
 // predicate. Keep their feature flags and requirements checks unchanged.
-const APPSHOT_AVAILABILITY = new RegExp(
-  `if\\(!(?<gate>${IDENT})\\(${IDENT}\\)\\|\\|[^;]{1,300}\\)return!1;` +
-    `let\\{data:(?<data>${IDENT})\\}=[^;]{1,200};return null!=\\k<data>&&\\k<data>\\.requirements\\?\\.allowAppshots!==!1\\}\\),` +
-    `[^;]{1,500};function \\k<gate>\\((?<platform>${IDENT})\\)\\{return(?<predicate>` +
+const APPSHOT_ACCOUNT = new RegExp(
+  `let (?<platform>${IDENT})=[^;]{1,100};if\\(!(?<gate>${IDENT})\\(\\k<platform>\\)\\|\\|[^;]{1,300}\\)return!1;` +
+    `let\\{data:(?<data>${IDENT})\\}=[^;]{1,200};return null!=\\k<data>&&\\k<data>\\.requirements\\?\\.allowAppshots!==!1\\}\\),`,
+  "g",
+);
+const APPSHOT_HOST_GATE = new RegExp(
+  `(?<prefix>function (?<gate>${IDENT})\\((?<platform>${IDENT})\\)\\{return)` +
     `(?<patched>"linux"===\\k<platform>\\/\\*${APPSHOT_AVAILABILITY_MARKER}\\*\\/\\|\\|)?` +
-    `"macOS"===\\k<platform>\\|\\|"windows"===\\k<platform>)\\}` +
-    `(?=${IDENT}\\.d\\(${IDENT},\\{\\},\\{[^{};]{1,100}async function\\(\\{scope:${IDENT},hostId:${IDENT},queryClient:${IDENT}\\}\\)` +
-    `\\{let ${IDENT}=[^;]{1,100};if\\(!\\k<gate>\\(${IDENT}\\)\\|\\|)`,
+    `"macOS"===\\k<platform>\\|\\|"windows"===\\k<platform>\\}` +
+    `${IDENT}\\.d\\(${IDENT},\\{\\},\\{[^{};]{1,100}async function\\(\\{scope:${IDENT},hostId:${IDENT},queryClient:(?<client>${IDENT})\\}\\)` +
+    `\\{let (?<hostPlatform>${IDENT})=[^;]{1,100};if\\(!\\k<gate>\\(\\k<hostPlatform>\\)\\|\\|[^;]+\\)return!1;` +
+    `let (?<data>${IDENT})=await \\k<client>\\.ensureQueryData\\([^;]+\\);return \\k<data>\\.requirements\\?\\.allowAppshots!==!1\\}`,
   "g",
 );
 
@@ -24,7 +30,7 @@ function applyLinuxAppshotAvailabilityPatch(currentSource) {
   const owner = appshotAvailabilityOwner(currentSource);
   if (owner != null) {
     if (owner.groups.patched != null) return currentSource;
-    const start = owner.index + owner[0].length - owner.groups.predicate.length - 1;
+    const start = owner.index + owner.groups.prefix.length;
     return currentSource.slice(0, start) +
       `"linux"===${owner.groups.platform}/*${APPSHOT_AVAILABILITY_MARKER}*/||` +
       currentSource.slice(start);
@@ -39,10 +45,19 @@ function matchesLinuxAppshotAvailabilityContract(source) {
 }
 
 function appshotAvailabilityOwner(source) {
-  const matches = [...source.matchAll(APPSHOT_AVAILABILITY)];
-  if (matches.length !== 1) return null;
+  const accounts = [...source.matchAll(APPSHOT_ACCOUNT)];
+  const gates = [...source.matchAll(APPSHOT_HOST_GATE)];
+  if (accounts.length !== 1 || gates.length !== 1) return null;
+  const [account] = accounts;
+  const [gate] = gates;
+  if (account.groups.gate !== gate.groups.gate || account.index >= gate.index) return null;
+
+  // Intervening atoms now contain statements and callbacks. They must balance
+  // without leaving the factory, where the same minified name could be reused.
+  const between = `{${source.slice(account.index + account[0].length, gate.index)}}`;
+  if (findMatchingBrace(between, 0) !== between.length - 1) return null;
   const markers = source.split(APPSHOT_AVAILABILITY_MARKER).length - 1;
-  return markers === Number(matches[0].groups.patched != null) ? matches[0] : null;
+  return markers === Number(gate.groups.patched != null) ? gate : null;
 }
 
 function linuxAppshotWaylandHelperSource() {

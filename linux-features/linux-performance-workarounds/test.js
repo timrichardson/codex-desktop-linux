@@ -146,7 +146,7 @@ test("current Markdown animation workaround disables streaming fades", () => {
   assert.equal(applyLinuxMarkdownAnimationPerformancePatch(patched), patched);
 });
 
-test("Markdown animation workaround fails closed without the image rule or with duplicates", () => {
+test("Markdown animation workaround rejects drifted rules and duplicate owners", () => {
   const source = currentMarkdownStylesheetFixture();
   for (const drifted of [
     source.replace("both image-enter-VfEUgK", "both image-pop-VfEUgK"),
